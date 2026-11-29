@@ -26,14 +26,16 @@ omp plugin link ./sheys-omp-plugins
 
 ## Compatibility
 
-Tested against omp 18.18.x and 19.0.1.
-These plugins read pi-tui internals, so an omp update can move them out from under the code.
+Tested against omp 19.3.0.
+These plugins use omp's public extension APIs only: the transcript presenter API, the extension
+event stream and its settings handles. They import nothing from pi-tui, so an omp release that
+moves pi-tui's internals cannot break them.
 
 ```sh
 pnpm smoke
 ```
 
-The smoke test loads both extensions in a headless omp and fails if either no longer registers its command.
+The smoke test loads the extension in a headless omp and fails if it no longer registers its command.
 It catches broken host imports, which is how an omp update usually breaks these plugins.
 It needs `omp` on `PATH`.
 
@@ -41,7 +43,7 @@ It needs `omp` on `PATH`.
 pnpm typecheck
 ```
 
-Type checks both plugins against the published 19.0.1 host types.
+Type checks the plugin against the published 19.3.0 host types.
 
 ```sh
 pnpm check
@@ -51,45 +53,17 @@ Runs both checks in one go; that is the CI entry point.
 
 ## Fullscreen
 
-Claude Code / Pi style fullscreen mode: the transcript scrolls inside the terminal's
-alternate screen while the editor, status line and widgets stay pinned to the bottom.
-On by default.
+Native since omp 19.3.0, which is why this package no longer ships a fullscreen extension: omp
+draws the alternate screen itself, with the transcript scrolled inside it and the composer,
+status line and widgets pinned to the bottom.
 
-```
-┌────────────────────────────────────────────┐
-│ transcript (scrolls)                       │
-│ • assistant text                           │
-│ • 13 commands, 9 thoughts  (ctrl+o)        │
-│            ↓ 42 more lines                 │
-├────────────────────────────────────────────┤
-│ pending messages, todos, working row       │
-│ ┌ editor ───────────────────────────────┐  │
-│ │ your draft                            │  │
-│ └───────────────────────────────────────┘  │
-│ status line                         70% ▍  │
-└────────────────────────────────────────────┘
+```yaml
+tui.screen: fullscreen
 ```
 
-| Action | Input |
-|---|---|
-| Scroll | mouse wheel, PgUp / PgDn |
-| Jump to latest / top | Ctrl+End / Ctrl+Home, or click the `↓ N more lines` bar |
-| Toggle | `/fullscreen [on\|off]`; `OMP_FULLSCREEN=0` starts with it off |
-| Copy | drag over the transcript or the composer; it copies on release (drag past the top or bottom edge of the transcript to scroll). A click or any key clears the highlight |
-
-Notes:
-
-- Selection covers the transcript and the composer (your draft, status line). Copying from
-  the composer drops the frame's border glyphs. The terminal's own selection still works
-  with Shift+drag (Option+drag in iTerm2).
-- Finished messages reach the shell's scrollback when the mode is turned off or omp exits.
-- It patches pi-tui internals at runtime (tested against omp 18.18.x and 19.0.1); an omp update can
-  break it. `/fullscreen off` or `OMP_FULLSCREEN=0` falls back to the normal screen.
-- If a frame throws, the error goes to omp's log, the mode turns itself off and the normal screen
-  comes back, so a host change cannot wedge the UI. `/fullscreen on` retries.
-- The patches install when the mode first starts, so `OMP_FULLSCREEN=0` leaves the host untouched
-  until you switch it on. A second extension that wraps `Composer.renderFrame` or `TUI.showOverlay`
-  must call the method it replaces.
+Settings → Appearance → Display → Screen → Fullscreen does the same. PgUp/PgDn, Ctrl+Home/Ctrl+End
+and the mouse wheel scroll the transcript, drag selects text (Shift+drag bypasses omp's own
+selection), and the transcript is written to the terminal when omp exits.
 
 ## Tool groups
 
@@ -103,27 +77,21 @@ collapses into one summary row.
 | Action | Input |
 |---|---|
 | First-time setup | `/toolgroups on` (turns on omp's *Extension Transcript Presenters* setting, which is off by default) |
-| Expand / collapse one group | click its summary row; click the title row of any of its cards to fold it again (fullscreen mode) |
-| Expand / collapse all | Ctrl+O |
+| Expand / collapse | Ctrl+O, omp's own transcript toggle |
 | Toggle | `/toolgroups [on\|off]`; `OMP_TOOLGROUPS=0` starts with it off |
-| Usage rows | `/toolgroups stats [final\|all]`; `OMP_TOOLGROUPS_STATS=all` keeps every row |
 
 Notes:
 
 - While the agent works, the newest call stays visible under the summary; it folds in when the run ends.
   A group of one call shows omp's own one-row summary.
 - Edits, writes, subagent tasks, `ask` and todo updates are never grouped: they draw in full and end the group.
-- With `display.showTokenUsage`, omp adds a stats row after every model request. Rows of requests that
-  ended in tool calls are hidden, so each turn keeps one row under its final answer. This part patches
-  pi-tui internals; it switches itself off if an omp update moves them, and a failed tag only logs a
-  warning instead of breaking the transcript.
-- While a group is live, its summary shimmers with omp's native shimmer, so `display.shimmer`
-  selects classic or KITT (fullscreen mode only; disabled stops it, as do reduced/no Motion).
-- While a group is live, omp's live `Thinking…` pulse is hidden: the summary already counts it
-  (fullscreen mode only).
+- The summary row is static. omp 19.2.0 removed pi-tui's shimmer helpers, so the counts no longer
+  animate; the row is coloured by omp's own theme.
+- Usage rows are omp's own (`display.showTokenUsage`); the plugin no longer hides the ones under
+  tool calls, since that needed a pi-tui monkey-patch.
 - Finished thoughts are counted but drawn by omp as usual (hide them with `hideThinkingBlock`).
-- Built on omp's public transcript presenter API, so it should survive omp updates better than Fullscreen.
-  Without Fullscreen, Ctrl+O only re-expands blocks still on screen (stock omp behavior); with it, every group expands.
+- Built on omp's public transcript presenter API: no internals are patched, so an omp update that
+  moves pi-tui's internals cannot break it.
 
 ## Gemini Agent (`agy-acp`)
 

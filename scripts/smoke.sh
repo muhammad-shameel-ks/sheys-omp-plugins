@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Loads both extensions in a headless omp and checks that they register their
+# Loads the extensions in a headless omp and checks that they register their
 # commands. This catches broken host imports, which is how an omp update
 # usually breaks these plugins.
 set -euo pipefail
@@ -37,7 +37,7 @@ out=$(
 	cd "$work" &&
 		env HOME="$smoke_home" timeout 60 omp --mode rpc --no-ui --no-extensions --no-session --no-skills --no-context-files \
 			--model smoke/smoke-model \
-			-e "$root/fullscreen/index.ts" -e "$root/toolgroups/index.ts" </dev/null 2>&1
+			-e "$root/toolgroups/index.ts" </dev/null 2>&1
 )
 status=$?
 set -e
@@ -48,7 +48,7 @@ if [ "$status" -ne 0 ]; then
 	exit 1
 fi
 
-for command in fullscreen toolgroups; do
+for command in toolgroups; do
 	if ! grep -q "\"name\":\"$command\"" <<<"$out"; then
 		printf '%s\n' "$out" >&2
 		echo "smoke: /$command did not register" >&2

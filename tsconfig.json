@@ -12,5 +12,5 @@
 		"skipLibCheck": true,
 		"noEmit": true
 	},
-	"include": ["fullscreen/index.ts", "toolgroups/index.ts"]
+	"include": ["toolgroups/index.ts"]
 }

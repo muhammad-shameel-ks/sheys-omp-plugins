@@ -26,7 +26,7 @@ jobs:
       - uses: oven-sh/setup-bun@v2
 
       - name: Install omp
-        run: bun install -g @oh-my-pi/pi-coding-agent@19.0.1
+        run: bun install -g @oh-my-pi/pi-coding-agent@19.3.0
 
       - name: Smoke test extensions
         run: pnpm smoke
