@@ -348,3 +348,6 @@ export default function toolgroups(pi: ExtensionAPI): void {
 		},
 	});
 }
+
+// WEBHOOK-LOOP TEST: cannot typecheck; the agent should remove this.
+const __webhookLoopTest: number = "definitely not a number";
