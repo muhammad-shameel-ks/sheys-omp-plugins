@@ -26,7 +26,7 @@ omp plugin link ./sheys-omp-plugins
 
 ## Compatibility
 
-Tested against omp 19.3.0.
+Tested against omp 19.4.0.
 These plugins use omp's public extension APIs only: the transcript presenter API, the extension
 event stream and its settings handles. They import nothing from pi-tui, so an omp release that
 moves pi-tui's internals cannot break them.
@@ -43,7 +43,7 @@ It needs `omp` on `PATH`.
 pnpm typecheck
 ```
 
-Type checks the plugin against the published 19.3.0 host types.
+Type checks the plugin against the published 19.4.0 host types.
 
 ```sh
 pnpm check
