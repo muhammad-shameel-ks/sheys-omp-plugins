@@ -35,7 +35,7 @@ import {
 	resolveWireModelId,
 	toOmpModels,
 } from "./provider.ts";
-import { createAgyUsageProvider, decodeGoKeyringSecret, parseCliToken, parseQuotaSummary } from "./usage.ts";
+import { createAgyUsageProvider, parseAgyUsageOutput } from "./usage.ts";
 
 const tempDirs: string[] = [];
 
@@ -717,110 +717,68 @@ describe("thinking efforts", () => {
 	});
 });
 
-describe("agy usage provider (T3 Code-style)", () => {
+describe("agy usage provider (headless CLI)", () => {
 	const NOW = Date.parse("2026-11-25T12:00:00Z");
-	const credential = { type: "oauth" as const, refreshToken: "oauth-personal", accessToken: "agy-acp-session" };
-	const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
-	const token = { accessToken: "real-token", expiresAt: NOW + 3_600_000 };
-	const make = (readToken: () => Promise<typeof token | undefined> = async () => token) =>
-		createAgyUsageProvider({ readToken, now: () => NOW });
+	const real = [
+		"Gemini Models\tWeekly Limit Remaining\t100%\t2026-12-08T09:30:56Z",
+		"Gemini Models\tFive Hour Limit Remaining\t100%\t2026-12-01T14:30:56Z",
+	].join("\n");
 
-	it("decodes go-keyring secrets and CLI token JSON", () => {
-		const inner = JSON.stringify({ token: { access_token: "a", refresh_token: "r", expiry: "2026-11-25T13:00:00Z" } });
-		const encoded = `go-keyring-base64:${Buffer.from(inner).toString("base64")}`;
-		assert.equal(decodeGoKeyringSecret(encoded), inner);
-		assert.equal(parseCliToken(decodeGoKeyringSecret(encoded))?.accessToken, "a");
-		assert.equal(parseCliToken("not json"), undefined);
+	it("parses the real agy -p /usage rows", () => {
+		const limits = parseAgyUsageOutput(real);
+		assert.equal(limits.length, 2);
+		const weekly = limits.find(l => l.window?.id === "weekly")!;
+		assert.equal(weekly.label, "Weekly");
+		assert.equal(weekly.amount.remainingFraction, 1);
+		assert.equal(weekly.amount.usedFraction, 0);
+		assert.equal(weekly.window?.resetsAt, Date.parse("2026-12-08T09:30:56Z"));
+		assert.equal(weekly.window?.durationMs, 604_800_000);
+		assert.equal(weekly.status, "ok");
+		const five = limits.find(l => l.window?.id === "5h")!;
+		assert.equal(five.window?.durationMs, 18_000_000);
 	});
 
-	it("reads the keyring token, hits both hosts and parses string windows", async () => {
-		const seen: { url: string; auth: string | null }[] = [];
-		const report = await make().fetchUsage(
-			{ provider: "agy", credential },
-			{
-				fetch: (async (url: string, init?: RequestInit) => {
-					seen.push({ url, auth: new Headers(init?.headers).get("authorization") });
-					if (url.includes("userinfo")) return json({ id: "g-123" });
-					if (url.startsWith("https://daily-") && url.endsWith("retrieveUserQuotaSummary")) {
-						return json({
-							groups: [
-								{
-									buckets: [
-										{
-											bucketId: "gemini-weekly",
-											window: "weekly",
-											remainingFraction: 0.5,
-											resetTime: "2026-11-28T00:00:00Z",
-										},
-									],
-								},
-							],
-						});
-					}
-					return json({});
-				}) as typeof fetch,
-			},
+	it("ignores junk lines and unknown windows", () => {
+		const limits = parseAgyUsageOutput(
+			["", "not a row", "Gemini Models\tSomething Else\t50%", "Gemini Models\tWeekly Limit Remaining\tabc"].join("\n"),
 		);
-		assert.ok(seen.every(c => c.auth === "Bearer real-token"));
-		assert.ok(seen.some(c => c.url.startsWith("https://daily-cloudcode-pa.googleapis.com")));
-		assert.ok(seen.some(c => c.url.startsWith("https://cloudcode-pa.googleapis.com")));
-		const limit = report!.limits[0]!;
-		assert.equal(limit.label, "Gemini · Weekly");
-		assert.equal(limit.amount.remainingFraction, 0.5);
-		assert.equal(limit.window?.durationMs, 604_800_000);
-		assert.equal(limit.window?.resetsAt, Date.parse("2026-11-28T00:00:00Z"));
-		assert.equal(limit.scope.accountId, "g-123");
-		assert.ok(!limit.scope.shared);
+		assert.equal(limits.length, 0);
 	});
 
-	it("marks 3p buckets as one shared Claude & GPT group", () => {
-		const limits = parseQuotaSummary(
-			{ buckets: [{ bucketId: "3p-5h", window: "5h", remainingFraction: 0.1, resetTime: "2026-11-25T15:00:00Z" }] },
-			NOW,
+	it("keeps the most-consumed reading when families share a window", () => {
+		const limits = parseAgyUsageOutput(
+			[
+				"Gemini Models\tWeekly Limit Remaining\t90%\t2026-12-08T09:30:56Z",
+				"Claude Models\tWeekly Limit Remaining\t20%\t2026-12-08T09:30:56Z",
+			].join("\n"),
 		);
-		assert.equal(limits[0]!.label, "Claude & GPT (shared) · 5-hour");
-		assert.equal(limits[0]!.scope.shared, true);
-		assert.equal(limits[0]!.scope.sharedGroup, "3p");
+		assert.equal(limits.length, 1);
+		assert.equal(limits[0]!.amount.remainingFraction, 0.2);
 		assert.equal(limits[0]!.status, "warning");
-		assert.equal(limits[0]!.window?.durationMs, 18_000_000);
 	});
 
-	it("hides the reset of an untouched rolling bucket", () => {
-		const limits = parseQuotaSummary(
-			{ buckets: [{ bucketId: "gemini-x", window: "5h", remainingFraction: 1, resetTime: new Date(NOW + 5 * 3_600_000).toISOString() }] },
-			NOW,
-		);
-		assert.equal(limits[0]!.window?.resetsAt, undefined);
+	it("marks an exhausted window", () => {
+		const limits = parseAgyUsageOutput("Gemini Models\tWeekly Limit Remaining\t0%\t2026-12-08T09:30:56Z");
+		assert.equal(limits[0]!.status, "exhausted");
 	});
 
-	it("falls back to fetchAvailableModels when summaries are empty", async () => {
-		const ops: string[] = [];
-		const report = await make().fetchUsage(
-			{ provider: "agy", credential },
-			{
-				fetch: (async (url: string) => {
-					if (url.includes("userinfo")) return new Response("{}", { status: 401 });
-					ops.push(url.split(":").pop()!);
-					if (url.endsWith("retrieveUserQuotaSummary")) return json({ groups: [] });
-					return json({
-						models: {
-							"claude-sonnet-4-6": { modelProvider: "MODEL_PROVIDER_ANTHROPIC", quotaInfo: { remainingFraction: 0.1 } },
-						},
-					});
-				}) as typeof fetch,
-			},
-		);
-		assert.ok(ops.includes("fetchAvailableModels"));
-		assert.equal(report?.limits[0]?.id, "claude-quota");
-		assert.equal(report?.limits[0]?.status, "warning");
+	it("reports the CLI as the source and returns null when it fails", async () => {
+		const provider = createAgyUsageProvider({ runUsage: async () => real, now: () => NOW });
+		const report = await provider.fetchUsage({ provider: "gemini-agent" });
+		assert.equal(report?.provider, "gemini-agent");
+		assert.equal(report?.fetchedAt, NOW);
+		assert.equal(report?.metadata?.source, "agy -p /usage");
+
+		const broken = createAgyUsageProvider({ runUsage: async () => { throw new Error("agy missing"); } });
+		assert.equal(await broken.fetchUsage({ provider: "gemini-agent" }), null);
 	});
 
-	it("returns null when no token or the token is expired", async () => {
-		const ctx = { fetch: (async () => json({})) as typeof fetch };
-		assert.equal(await make(async () => undefined).fetchUsage({ provider: "agy", credential }, ctx), null);
-		assert.equal(
-			await make(async () => ({ accessToken: "x", expiresAt: NOW - 1 })).fetchUsage({ provider: "agy", credential }, ctx),
-			null,
-		);
+	it("never reads a credential", async () => {
+		// The provider takes no token and calls no endpoint: fetchUsage ignores the
+		// credential the host passes, which is what §6 requires.
+		const provider = createAgyUsageProvider({ runUsage: async () => real, now: () => NOW });
+		const report = await provider.fetchUsage({ provider: "gemini-agent", credential: { accessToken: "should-not-be-used" } });
+		assert.ok(report);
+		assert.equal(JSON.stringify(report).includes("should-not-be-used"), false);
 	});
 });

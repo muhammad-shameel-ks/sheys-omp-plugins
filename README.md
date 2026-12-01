@@ -95,9 +95,11 @@ Notes:
 
 ## Gemini Agent (`agy-acp`)
 
-> **Disabled by default.** Google's Antigravity Additional Terms (§6) and FAQ say using third-party software with an Antigravity login, or wrapping `agy` in third-party coding agents, is not supported on consumer plans and can lead to suspension. The extension does nothing unless `OMP_AGY_ENABLE=1` is set; doing so on a consumer Google account is at your own risk. It will be enabled once Google publishes official guidance that allows this use.
+> **Disabled by default.** Antigravity's Additional Terms §6 was rewritten on 2026-12-01. It now permits "running the unmodified Antigravity harness through its supported interfaces — such as wrapping it with a third-party UI (for example, via Agent Client Protocol), calling it as a tool or subagent from another harness, using the Antigravity CLI in headless mode". It still prohibits using Antigravity credentials directly inside third-party software, repurposing the harness "as a raw model proxy for an external agent loop or inference backend", and sharing entitlements.
 >
-> Known risks to resolve before enabling by default: the ACP client name defaults to `zed` (to expose the Claude/GPT catalog), and `/usage` reads `agy`'s saved OAuth token directly. Google has said neither is covered by its guidance for third-party clients.
+> This extension still needs work before it sits inside the permitted set: it registers `agy` as a **model provider**, so omp runs the agent loop while `agy` supplies inference — the shape §6 calls a raw model proxy. The compliant form is the one the same clause permits: call `agy` as a tool or subagent and let it keep its own loop, tools and system prompt. Until that rework lands, it stays behind `OMP_AGY_ENABLE=1`.
+>
+> `/usage` no longer reads `agy`'s stored sign-in: it runs `agy -p /usage`, which §6 permits by name. The ACP client name still defaults to `zed` to expose the Claude/GPT catalog — that remains a deliberate spoof of another client and is the other thing to settle before enabling by default.
 
 T3-Code-style Gemini Agent (Antigravity CLI, `agy`) ACP provider for `omp` using your native `/login` and `/models` flows:
 
@@ -115,7 +117,7 @@ Notes:
   - `OMP_AGY_ACP_CLIENT`: override ACP `clientInfo.name` (defaults to `zed`, which exposes the full Gemini + Claude + GPT-OSS catalog).
   - `OMP_AGY_APPROVE`: permission policy (`ask`, `accept-edits`, or `auto`; defaults to `ask`).
   - `OMP_AGY_FORCE_FILE_STORAGE=1`: sets `AGY_ACP_FORCE_FILE_STORAGE=1` when spawning `agy`.
-- `/usage` reads limits using `agy`'s own saved sign-in (keychain or token file), as T3 Code does; the token is never stored by omp.
+- `/usage` runs `agy -p /usage` and parses its tab-separated rows. No token is read, no Antigravity endpoint is called, and no Antigravity User-Agent is sent.
 
 ## License
 
