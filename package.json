@@ -23,6 +23,6 @@
 		"typescript": "^5.9.0"
 	},
 	"omp": {
-		"extensions": ["./toolgroups/index.ts", "./agy-acp/index.ts"]
+		"extensions": ["./toolgroups/index.ts"]
 	}
 }
