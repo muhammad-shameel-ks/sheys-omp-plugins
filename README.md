@@ -27,16 +27,16 @@ omp plugin link ./sheys-omp-plugins
 ## Compatibility
 
 Tested against omp 19.3.0.
-These plugins use omp's public extension APIs only: the transcript presenter API, the extension
-event stream and its settings handles. They import nothing from pi-tui, so an omp release that
-moves pi-tui's internals cannot break them.
+The plugin uses omp's public extension APIs only: the transcript presenter API, the extension
+event stream and its settings handles. It imports nothing from pi-tui, so an omp release that
+moves pi-tui's internals cannot break it.
 
 ```sh
 pnpm smoke
 ```
 
 The smoke test loads the extension in a headless omp and fails if it no longer registers its command.
-It catches broken host imports, which is how an omp update usually breaks these plugins.
+It catches broken host imports, which is how an omp update usually breaks the plugin.
 It needs `omp` on `PATH`.
 
 ```sh
@@ -93,29 +93,18 @@ Notes:
 - Built on omp's public transcript presenter API: no internals are patched, so an omp update that
   moves pi-tui's internals cannot break it.
 
-## Gemini Agent (`agy-acp`)
+## Gemini Agent (`agy-acp`) — removed
 
-> **Disabled by default.** Google's Antigravity Additional Terms (§6) and FAQ say using third-party software with an Antigravity login, or wrapping `agy` in third-party coding agents, is not supported on consumer plans and can lead to suspension. The extension does nothing unless `OMP_AGY_ENABLE=1` is set; doing so on a consumer Google account is at your own risk. It will be enabled once Google publishes official guidance that allows this use.
->
-> Known risks to resolve before enabling by default: the ACP client name defaults to `zed` (to expose the Claude/GPT catalog), and `/usage` reads `agy`'s saved OAuth token directly. Google has said neither is covered by its guidance for third-party clients.
+omp 18.20.2 added the native `antigravity-cli` provider: it downloads and updates `agy`
+itself, signs in with Google, and serves the Gemini, Claude and GPT-OSS models an Antigravity
+account offers, with native thinking levels, retained conversations across tool steps and host
+tool execution. 19.4.10 added the native `google-ai-ultra` plan provider as well. This package's
+`gemini-agent` provider duplicated the ACP route, so it is gone; use `/login antigravity-cli`
+(or `/login google-ai-ultra`) instead.
 
-T3-Code-style Gemini Agent (Antigravity CLI, `agy`) ACP provider for `omp` using your native `/login` and `/models` flows:
-
-- Adds a `gemini-agent` entry (`Gemini Agent`) directly in `/login`.
-- Exposes Gemini Agent models natively under `gemini-agent/...` in `/models` (discovered dynamically from `agy acp`).
-- Spawns unmodified `agy acp --stdio` with `clientInfo.name = "zed"` (no `--agent bridge`,
-  no `_meta.antigravity.systemPrompt.append`, and no loopback MCP tool hijacking).
-
-Notes:
-
-- Requires `agy` installed on `PATH` (or `OMP_AGY_ACP_BIN=/path/to/agy`).
-- `/login` -> `gemini-agent` verifies any existing `agy` login or runs ACP authentication (`oauth-personal`,
-  `oauth-business`, `gemini-api-key`, `agent-platform`).
-- Optional environment variables:
-  - `OMP_AGY_ACP_CLIENT`: override ACP `clientInfo.name` (defaults to `zed`, which exposes the full Gemini + Claude + GPT-OSS catalog).
-  - `OMP_AGY_APPROVE`: permission policy (`ask`, `accept-edits`, or `auto`; defaults to `ask`).
-  - `OMP_AGY_FORCE_FILE_STORAGE=1`: sets `AGY_ACP_FORCE_FILE_STORAGE=1` when spawning `agy`.
-- `/usage` reads limits using `agy`'s own saved sign-in (keychain or token file), as T3 Code does; the token is never stored by omp.
+The `/usage` quota card went with it: it read `agy`'s saved OAuth token directly, which is the
+credential-proxying practice Google's Additional Terms §6 names as a breach. Nothing here
+re-implements it.
 
 ## License
 
