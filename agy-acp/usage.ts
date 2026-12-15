@@ -1,28 +1,17 @@
 /**
- * `/usage` provider for Antigravity, mirroring T3 Code's Antigravity limits probe:
- * reads the sign-in `agy` already keeps (OS keyring / token file) at call time,
- * never persists it, and queries the Cloud Code quota endpoints.
+ * `/usage` for Antigravity, backed by the official `agy usage --json` command.
+ *
+ * The CLI owns authentication and quota endpoints, so this extension never
+ * reads, stores, or forwards Antigravity OAuth tokens itself.
  */
 import { execFile } from "node:child_process";
-import { readFile } from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
+import { resolveAgyBinary } from "./client.ts";
 
-const DAILY_ENDPOINT = "https://daily-cloudcode-pa.googleapis.com";
-const PROD_ENDPOINT = "https://cloudcode-pa.googleapis.com";
-const USERINFO_URL = "https://www.googleapis.com/oauth2/v2/userinfo";
 const PROVIDER_ID = "gemini-agent";
-
-// Consumer tiers are metered on the daily host, GCP-terms tiers on prod.
-const ENDPOINTS: Record<string, readonly string[]> = {
-	"oauth-personal": [DAILY_ENDPOINT, PROD_ENDPOINT],
-	"oauth-business": [PROD_ENDPOINT, DAILY_ENDPOINT],
+const SUMMARY_WINDOW_MINS: Record<string, number> = {
+	"5h": 5 * 60,
+	weekly: 7 * 24 * 60,
 };
-
-const SUMMARY_WINDOW_MINS = new Map([
-	["5h", 5 * 60],
-	["weekly", 7 * 24 * 60],
-]);
 
 export interface UsageCredentialLike {
 	type?: string;
@@ -77,93 +66,6 @@ export interface UsageReportLike {
 	raw?: unknown;
 }
 
-export interface AgyCliToken {
-	accessToken: string;
-	refreshToken?: string;
-	expiresAt?: number;
-}
-
-export function antigravityUserAgent(platform: string = process.platform, arch: string = process.arch): string {
-	return `antigravity/hub/2.24.0 (aidev_client; os_type=${platform}; arch=${arch}; cl=963137146)`;
-}
-
-// ---------------------------------------------------------------------------
-// Token discovery (read-only; same sources T3 Code uses)
-// ---------------------------------------------------------------------------
-
-/** go-keyring stores UTF-8, which it prefixes and encodes on macOS. */
-export function decodeGoKeyringSecret(secret: string): string {
-	if (secret.startsWith("go-keyring-base64:")) {
-		return Buffer.from(secret.slice("go-keyring-base64:".length), "base64").toString("utf8");
-	}
-	if (secret.startsWith("go-keyring-encoded:")) {
-		return Buffer.from(secret.slice("go-keyring-encoded:".length), "hex").toString("utf8");
-	}
-	return secret;
-}
-
-function run(cmd: string, args: string[]): Promise<string | undefined> {
-	return new Promise(resolve => {
-		execFile(cmd, args, { timeout: 5_000, maxBuffer: 1 << 20 }, (err, stdout) => {
-			if (err) return resolve(undefined);
-			const out = stdout.replace(/\r?\n$/, "");
-			resolve(out.length > 0 ? out : undefined);
-		});
-	});
-}
-
-async function readKeyringSecret(): Promise<string | undefined> {
-	let raw: string | undefined;
-	if (process.platform === "darwin") {
-		raw = await run("security", ["find-generic-password", "-s", "gemini", "-a", "antigravity", "-w"]);
-	} else if (process.platform === "linux") {
-		raw = await run("secret-tool", ["lookup", "service", "gemini", "username", "antigravity"]);
-	}
-	return raw ? decodeGoKeyringSecret(raw) : undefined;
-}
-
-async function readTokenFile(): Promise<string | undefined> {
-	const home = os.homedir();
-	const candidates = [
-		path.join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
-		path.join(home, ".gemini", "antigravity-acp", "antigravity-oauth-token"),
-	];
-	for (const file of candidates) {
-		try {
-			return await readFile(file, "utf8");
-		} catch {
-			// try next
-		}
-	}
-	return undefined;
-}
-
-export function parseCliToken(stored: string): AgyCliToken | undefined {
-	try {
-		const parsed = JSON.parse(stored) as { token?: { access_token?: unknown; refresh_token?: unknown; expiry?: unknown } };
-		const token = parsed.token;
-		if (!token || typeof token.access_token !== "string" || token.access_token.length === 0) return undefined;
-		const expiry = typeof token.expiry === "string" ? Date.parse(token.expiry) : Number.NaN;
-		return {
-			accessToken: token.access_token,
-			refreshToken: typeof token.refresh_token === "string" ? token.refresh_token : undefined,
-			expiresAt: Number.isFinite(expiry) ? expiry : undefined,
-		};
-	} catch {
-		return undefined;
-	}
-}
-
-/** Reads `agy`'s saved sign-in: token file first, then the OS keyring. */
-export async function readAgyCliToken(): Promise<AgyCliToken | undefined> {
-	const stored = (await readTokenFile()) ?? (await readKeyringSecret());
-	return stored ? parseCliToken(stored) : undefined;
-}
-
-// ---------------------------------------------------------------------------
-// Response parsing
-// ---------------------------------------------------------------------------
-
 function rec(value: unknown): Record<string, unknown> | undefined {
 	return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
 }
@@ -190,7 +92,7 @@ function makeLimit(
 	windowKind: "weekly" | "session" | "other",
 	durationMins: number | undefined,
 	shared: boolean,
-	accountId: string | undefined,
+	accountId?: string,
 ): UsageLimitLike {
 	const remaining = clamp01(remainingFraction);
 	const resetsAt = resetTime ? Date.parse(resetTime) : Number.NaN;
@@ -217,112 +119,99 @@ function makeLimit(
 }
 
 /** Untouched summary buckets report a rolling full-window reset; hide it. */
-function summaryResetTime(
-	bucket: Record<string, unknown>,
+function resetTimeFor(
+	remaining: number,
+	reset: string | undefined,
 	durationMins: number | undefined,
 	requestedAt: number,
 ): string | undefined {
-	const reset = str(bucket.resetTime);
-	const untouched =
-		bucket.remainingFraction === 1 &&
-		bucket.description === undefined &&
-		durationMins !== undefined &&
-		Math.abs(Date.parse(reset ?? "") - requestedAt - durationMins * 60_000) <= 60_000;
+	if (remaining !== 1 || reset === undefined || durationMins === undefined) return reset;
+	const untouched = Math.abs(Date.parse(reset) - requestedAt - durationMins * 60_000) <= 60_000;
 	return untouched ? undefined : reset;
 }
 
-/** Parses a `retrieveUserQuotaSummary` response (T3 Code's bucket/group model). */
-export function parseQuotaSummary(payload: unknown, requestedAt: number, accountId?: string): UsageLimitLike[] {
+/**
+ * Parses `agy usage --json` output.
+ *
+ * The envelope carries `command.data.groups[].buckets[]` with
+ * `remaining_fraction` and `reset_time`; `response` is the same data rendered as
+ * text. Groups are e.g. "Gemini Models", buckets `gemini-weekly`, `gemini-5h`,
+ * or `3p-*` for the shared Claude & GPT allowance.
+ */
+export function parseUsageCliPayload(payload: unknown, requestedAt: number, accountId?: string): UsageLimitLike[] {
 	const root = rec(payload);
-	if (!root) return [];
-	const rawGroups = Array.isArray(root.groups) ? root.groups : [];
-	const hasGroupBuckets = rawGroups.some(g => Array.isArray(rec(g)?.buckets) && (rec(g)!.buckets as unknown[]).length > 0);
-	const groups: Record<string, unknown>[] = hasGroupBuckets
-		? rawGroups.map(g => rec(g) ?? {})
-		: [{ buckets: root.buckets }];
+	const data = rec(rec(root?.command)?.data);
+	const rawGroups = Array.isArray(data?.groups)
+		? data.groups
+		: Array.isArray(root?.groups)
+			? root.groups
+			: [];
+	const limits = new Map<string, UsageLimitLike>();
 
-	const out = new Map<string, UsageLimitLike>();
-	for (const group of groups) {
-		const groupName = str(group.displayName)?.trim();
+	for (const rawGroup of rawGroups) {
+		const group = rec(rawGroup);
+		if (!group) continue;
+		const groupName = str(group.name)?.trim();
 		const buckets = Array.isArray(group.buckets) ? group.buckets : [];
 		for (const rawBucket of buckets) {
 			const bucket = rec(rawBucket);
-			const bucketId = str(bucket?.bucketId);
-			if (!bucket || !bucketId || bucket.disabled === true) continue;
-			if (typeof bucket.remainingFraction !== "number" || !Number.isFinite(bucket.remainingFraction)) continue;
+			if (!bucket || bucket.disabled === true) continue;
+			const remaining =
+				typeof bucket.remaining_fraction === "number"
+					? bucket.remaining_fraction
+					: typeof bucket.remainingFraction === "number"
+						? bucket.remainingFraction
+						: Number.NaN;
+			if (!Number.isFinite(remaining)) continue;
 
-			const shared = bucketId.startsWith("3p-");
-			const family = bucketId.startsWith("gemini-argon-")
-				? groupName || "Gemini Argon"
-				: bucketId.startsWith("gemini-carbon-")
-					? groupName || "Gemini Carbon"
-					: bucketId.startsWith("gemini-")
-						? "Gemini"
-						: shared
-							? "Claude & GPT (shared)"
-							: groupName || bucketId;
-			const windowName = str(bucket.window);
+			const bucketId = str(bucket.id) ?? `${groupName ?? "quota"}-${str(bucket.window) ?? "window"}`;
+			const windowName = str(bucket.window)?.toLowerCase();
 			const kind = windowName === "weekly" ? "weekly" : windowName === "5h" ? "session" : "other";
-			const durationMins = SUMMARY_WINDOW_MINS.get(windowName ?? "");
-			const kindLabel = kind === "weekly" ? "Weekly" : kind === "session" ? "5-hour" : str(bucket.displayName)?.trim() || "Quota";
-			if (out.has(bucketId)) continue;
-			out.set(
-				bucketId,
-				makeLimit(
-					bucketId,
-					`${family} · ${kindLabel}`,
-					bucket.remainingFraction,
-					summaryResetTime(bucket, durationMins, requestedAt),
-					kind,
-					durationMins,
-					shared,
-					accountId,
-				),
-			);
-		}
-	}
-	return [...out.values()];
-}
-
-/** Parses `fetchAvailableModels` per-model `quotaInfo` / `weeklyQuotaInfo` (older accounts). */
-export function parseAvailableModelsQuota(payload: unknown, accountId?: string): UsageLimitLike[] {
-	const models = rec(rec(payload)?.models);
-	if (!models) return [];
-	const out = new Map<string, UsageLimitLike>();
-	for (const [modelId, rawModel] of Object.entries(models)) {
-		const model = rec(rawModel);
-		if (!model) continue;
-		const provider = str(model.modelProvider);
-		const family =
-			provider === "MODEL_PROVIDER_GOOGLE" || modelId.startsWith("gemini-")
-				? "Gemini"
-				: provider === "MODEL_PROVIDER_ANTHROPIC" || modelId.startsWith("claude-")
-					? "Claude"
-					: provider === "MODEL_PROVIDER_OPENAI" || modelId.startsWith("gpt-")
-						? "GPT"
-						: undefined;
-		if (!family) continue;
-		for (const [suffix, quota] of [
-			["quota", rec(model.quotaInfo)],
-			["weekly", rec(model.weeklyQuotaInfo)],
-		] as const) {
-			if (!quota || typeof quota.remainingFraction !== "number" || !Number.isFinite(quota.remainingFraction)) continue;
-			const id = `${family.toLowerCase()}-${suffix}`;
+			const durationMins = windowName ? SUMMARY_WINDOW_MINS[windowName] : undefined;
+			const shared = bucketId.startsWith("3p-");
+			const family = groupName || (bucketId.startsWith("gemini-") ? "Gemini" : shared ? "Claude & GPT (shared)" : bucketId);
+			const kindLabel =
+				kind === "weekly" ? "Weekly" : kind === "session" ? "5-hour" : str(bucket.name)?.trim() || "Quota";
+			const reset = resetTimeFor(clamp01(remaining), str(bucket.reset_time) ?? str(bucket.resetTime), durationMins, requestedAt);
 			const limit = makeLimit(
-				id,
-				`${family} · ${suffix === "weekly" ? "Weekly" : "Reported quota"}`,
-				quota.remainingFraction,
-				str(quota.resetTime),
-				suffix === "weekly" ? "weekly" : "other",
-				suffix === "weekly" ? 7 * 24 * 60 : undefined,
-				family !== "Gemini",
+				bucketId,
+				`${family} · ${kindLabel}`,
+				remaining,
+				reset,
+				kind,
+				durationMins,
+				shared,
 				accountId,
 			);
-			const prev = out.get(id);
-			if (!prev || (limit.amount.usedFraction ?? 0) > (prev.amount.usedFraction ?? 0)) out.set(id, limit);
+			const prior = limits.get(bucketId);
+			if (!prior || (limit.amount.remainingFraction ?? 1) < (prior.amount.remainingFraction ?? 1)) {
+				limits.set(bucketId, limit);
+			}
 		}
 	}
-	return [...out.values()];
+	return [...limits.values()];
+}
+
+function runAgyUsage(signal?: AbortSignal): Promise<unknown> {
+	const binary = resolveAgyBinary();
+	const { promise, resolve, reject } = Promise.withResolvers<unknown>();
+	execFile(
+		binary,
+		["usage", "--json"],
+		{ timeout: 30_000, maxBuffer: 4 * 1024 * 1024, encoding: "utf8", signal },
+		(error, stdout) => {
+			if (error) {
+				reject(error);
+				return;
+			}
+			try {
+				resolve(JSON.parse(stdout));
+			} catch (parseError) {
+				reject(parseError);
+			}
+		},
+	);
+	return promise;
 }
 
 // ---------------------------------------------------------------------------
@@ -330,12 +219,12 @@ export function parseAvailableModelsQuota(payload: unknown, accountId?: string):
 // ---------------------------------------------------------------------------
 
 export interface AgyUsageProviderOptions {
-	readToken?: () => Promise<AgyCliToken | undefined>;
+	runUsage?: (signal?: AbortSignal) => Promise<unknown>;
 	now?: () => number;
 }
 
 export function createAgyUsageProvider(options: AgyUsageProviderOptions = {}) {
-	const readToken = options.readToken ?? readAgyCliToken;
+	const runUsage = options.runUsage ?? runAgyUsage;
 	const now = options.now ?? Date.now;
 
 	return {
@@ -345,74 +234,22 @@ export function createAgyUsageProvider(options: AgyUsageProviderOptions = {}) {
 			return params.provider === PROVIDER_ID;
 		},
 
-		async fetchUsage(params: UsageFetchParams, context: UsageFetchContext): Promise<UsageReportLike | null> {
-			const token = await readToken();
-			// The CLI stores no OAuth client, so an expired token can't be refreshed here.
-			if (!token || (token.expiresAt !== undefined && token.expiresAt <= now() + 60_000)) return null;
-
-			const authMethod = params.credential.refreshToken === "oauth-business" ? "oauth-business" : "oauth-personal";
-			const endpoints = ENDPOINTS[authMethod]!;
-			const headers = {
-				Authorization: `Bearer ${token.accessToken}`,
-				"Content-Type": "application/json",
-				"User-Agent": antigravityUserAgent(),
-			};
-			const body = JSON.stringify(params.credential.projectId ? { project: params.credential.projectId } : {});
-
-			const post = async (endpoint: string, operation: string): Promise<{ at: number; data: unknown } | undefined> => {
-				try {
-					const at = now();
-					const res = await context.fetch(`${endpoint}/v1internal:${operation}`, {
-						method: "POST",
-						headers,
-						body,
-						redirect: "manual",
-						signal: params.signal,
-					});
-					if (!res.ok) return undefined;
-					return { at, data: await res.json() };
-				} catch {
-					return undefined;
-				}
-			};
-
-			let accountId: string | undefined;
+		async fetchUsage(params: UsageFetchParams, _context: UsageFetchContext): Promise<UsageReportLike | null> {
 			try {
-				const res = await context.fetch(USERINFO_URL, {
-					headers: { Authorization: `Bearer ${token.accessToken}` },
-					redirect: "manual",
-					signal: params.signal,
-				});
-				if (res.ok) accountId = str(rec(await res.json())?.id);
+				const payload = await runUsage(params.signal);
+				const fetchedAt = now();
+				const limits = parseUsageCliPayload(payload, fetchedAt, params.credential.accountId);
+				if (limits.length === 0) return null;
+				return {
+					provider: PROVIDER_ID,
+					fetchedAt,
+					limits,
+					metadata: { source: "agy usage", accountId: params.credential.accountId },
+					raw: payload,
+				};
 			} catch {
-				// account id is optional
+				return null;
 			}
-
-			// Merge both hosts; the first (metered) host's reading of a bucket wins.
-			const merge = (lists: UsageLimitLike[][]): UsageLimitLike[] => {
-				const merged = new Map<string, UsageLimitLike>();
-				for (const l of lists.flat()) if (!merged.has(l.id)) merged.set(l.id, l);
-				return [...merged.values()];
-			};
-
-			const summaries = await Promise.all(endpoints.map(e => post(e, "retrieveUserQuotaSummary")));
-			let limits = merge(summaries.map(r => (r ? parseQuotaSummary(r.data, r.at, accountId) : [])));
-			let raw: unknown = summaries.map(r => r?.data);
-
-			if (limits.length === 0) {
-				const models = await Promise.all(endpoints.map(e => post(e, "fetchAvailableModels")));
-				limits = merge(models.map(r => (r ? parseAvailableModelsQuota(r.data, accountId) : [])));
-				raw = models.map(r => r?.data);
-			}
-			if (limits.length === 0) return null;
-
-			return {
-				provider: PROVIDER_ID,
-				fetchedAt: now(),
-				limits,
-				metadata: { accountId, authMethod },
-				raw,
-			};
 		},
 	};
 }

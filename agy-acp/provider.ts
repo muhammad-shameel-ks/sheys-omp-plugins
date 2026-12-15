@@ -5,11 +5,11 @@
  * (`models` + `fetchDynamicModels` + `streamSimple`) without custom UI chrome,
  * status indicators, or slash commands.
  *
- * Key T3 Code safety invariants preserved here:
+ * Safety invariants preserved here:
  * - Spawns unmodified `agy acp --stdio` (never `--agent bridge`).
  * - Never sends `_meta.antigravity.systemPrompt.append` or `context.systemPrompt`.
  * - Never mounts loopback MCP tool proxies (`mcpServers: []`).
- * - Identifies with `clientInfo.name` defaulting to `"t3-code"`.
+ * - Identifies as `omp` unless `OMP_AGY_ACP_CLIENT` overrides it.
  */
 import os from "node:os";
 import {
@@ -370,7 +370,7 @@ function formatToolLines(snapshot: TurnSnapshot, printedStatus: Map<string, stri
 		printedStatus.set(tool.id, tool.status);
 		const kind = tool.kind ? `[${tool.kind}] ` : "";
 		const loc = tool.locations.length > 0 ? ` @ ${tool.locations.join(", ")}` : "";
-		added.push(`• ${kind}${tool.title}${loc} (${tool.status})\n`);
+		added.push(`\n• ${kind}${tool.title}${loc} (${tool.status})\n`);
 	}
 	return added.join("");
 }
@@ -609,6 +609,7 @@ export class AgyProviderRuntime {
 			const printedTools = new Map<string, string>();
 
 			const ensureThinkingOpen = (): number => {
+				closeTextIfOpen();
 				if (thinkingIdx !== -1 && !thinkingClosed) return thinkingIdx;
 				thinkingIdx = output.content.push({ type: "thinking", thinking: "" }) - 1;
 				thinkingClosed = false;
@@ -691,7 +692,7 @@ export class AgyProviderRuntime {
 					}
 					const toolLines = formatToolLines(snapshot, printedTools);
 					if (toolLines) {
-						appendThinking(toolLines);
+						appendText(toolLines);
 					}
 					if (snapshot.text.length > emittedTextLen) {
 						const delta = snapshot.text.slice(emittedTextLen);
@@ -705,7 +706,7 @@ export class AgyProviderRuntime {
 					appendThinking(result.snapshot.thinking.slice(emittedThinkingLen));
 				}
 				const finalToolLines = formatToolLines(result.snapshot, printedTools);
-				if (finalToolLines) appendThinking(finalToolLines);
+				if (finalToolLines) appendText(finalToolLines);
 				if (result.snapshot.text.length > emittedTextLen) {
 					appendText(result.snapshot.text.slice(emittedTextLen));
 				}

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Loads the extensions in a headless omp and checks that they register their
-# commands. This catches broken host imports, which is how an omp update
+# Loads both extensions in a headless omp and checks that /toolgroups
+# registers. This catches broken host imports, which is how an omp update
 # usually breaks these plugins.
 set -euo pipefail
 
@@ -37,7 +37,8 @@ out=$(
 	cd "$work" &&
 		env HOME="$smoke_home" timeout 60 omp --mode rpc --no-ui --no-extensions --no-session --no-skills --no-context-files \
 			--model smoke/smoke-model \
-			-e "$root/toolgroups/index.ts" </dev/null 2>&1
+			-e "$root/toolgroups/index.ts" \
+			-e "$root/agy-acp/index.ts" </dev/null 2>&1
 )
 status=$?
 set -e
