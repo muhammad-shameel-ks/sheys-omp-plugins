@@ -2,10 +2,15 @@
  * Tool groups for oh-my-pi: each run of tool calls between two pieces of
  * assistant text collapses into one summary row, Claude Code style:
  *
- *   • 11 commands, 6 thoughts, 4 reads, 2 tools  (ctrl+o to expand)
+ *   • 11 commands · 6 thoughts · 4 reads · 2 tools  (⌃O to expand)
+ *
+ * Failures add a compact detail row naming the failed tool and its first error
+ * line, so a collapsed group still shows what broke without expanding.
  *
  * Built on the public transcript presenter API (`pi.registerTranscriptPresenter`),
- * so omp itself handles redraws and scrollback replays; no internals are patched.
+ * so omp itself handles redraws and scrollback replays. Request usage rows for
+ * tool-calling steps are hidden with a guarded patch of the interactive
+ * transcript presenter; grouping itself patches nothing.
  * The first call of a group draws the summary, the others draw nothing. While the
  * agent is still working, the newest call also shows as omp's own one-row summary
  * so live progress stays visible. A group of one call shows omp's one-row summary.
@@ -20,15 +25,19 @@
  * Ported to omp 19.3.0: a compact label is TspText, so the summary row is spans
  * (`{ t, s }`) the host draws with its own theme. 19.2.0 dropped pi-tui's root
  * exports (`shimmerText`, `shimmerEnabled`, `theme`) and `native/spans`, so this
- * plugin imports nothing from pi-tui: no shimmer, and the usage-row patch, which
- * patched pi-tui internals, is gone.
+ * plugin imports nothing from pi-tui: no shimmer, and request usage rows for
+ * tool-calling steps are hidden with a guarded patch of the interactive
+ * transcript presenter (set `OMP_TOOLGROUPS_STATS=all` to keep every request row).
  */
 import {
 	cfgExtensionTranscriptPresenters,
 	type ExtensionAPI,
 	type ExtensionContext,
+	formatKeyHint,
+	getKeybindings,
 	settings,
 } from "@oh-my-pi/pi-coding-agent";
+import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 
 /** Tools that draw in full and end the group they follow. */
 const UNGROUPED = new Set([
@@ -57,14 +66,18 @@ const CATEGORY_OF: Record<string, Category> = {
 	recall: "searches",
 };
 
-const NOUNS: Record<Category | "thoughts" | "failed", [string, string]> = {
+const NOUNS: Record<Category | "thoughts", [string, string]> = {
 	commands: ["command", "commands"],
 	thoughts: ["thought", "thoughts"],
 	reads: ["read", "reads"],
 	searches: ["search", "searches"],
 	tools: ["tool", "tools"],
-	failed: ["failed", "failed"],
 };
+
+interface Failure {
+	readonly name: string;
+	readonly detail?: string;
+}
 
 interface Group {
 	readonly ids: string[];
@@ -83,6 +96,8 @@ interface MessageLike {
 	readonly role: string;
 	readonly content?: unknown;
 	readonly toolCallId?: string;
+	readonly toolName?: string;
+	readonly timestamp?: number;
 	readonly isError?: boolean;
 	readonly display?: boolean;
 }
@@ -91,12 +106,99 @@ function isGroupable(toolName: string): boolean {
 	return !UNGROUPED.has(toolName);
 }
 
-function plural(count: number, [one, many]: [string, string]): string {
-	return `${count} ${count === 1 ? one : many}`;
-}
-
 function contentParts(message: MessageLike): readonly ContentPart[] {
 	return Array.isArray(message.content) ? (message.content as ContentPart[]) : [];
+}
+
+type TranscriptBlockLike = object;
+
+interface PresentHost {
+	readonly shell: {
+		readonly transcript: {
+			remove(block: TranscriptBlockLike): void;
+		};
+	};
+}
+
+type PresentMethod = (this: PresentHost, factory: () => unknown, options?: unknown) => TranscriptBlockLike;
+
+interface UsageInputsBlock {
+	readonly timestamp?: unknown;
+}
+
+interface UsageHideState {
+	patched: boolean;
+	/** Timestamps of assistant messages that called tools; their usage rows are intermediate. */
+	readonly hidden: Set<number>;
+}
+
+const USAGE_HIDE_KEY = Symbol.for("sheys-omp-plugins.toolgroups.usage-hide");
+const usageHideGlobals = globalThis as typeof globalThis & { [USAGE_HIDE_KEY]?: UsageHideState };
+const usageHideState: UsageHideState = (usageHideGlobals[USAGE_HIDE_KEY] ??= {
+	patched: false,
+	hidden: new Set<number>(),
+});
+
+/** The request timestamp usage-row blocks carry in their private inputs prop. */
+function usageRowTimestamp(block: TranscriptBlockLike): number | undefined {
+	for (const symbol of Object.getOwnPropertySymbols(block)) {
+		if (symbol.description !== "transcript.usageInputs") continue;
+		const inputs = (block as Record<symbol, unknown>)[symbol] as UsageInputsBlock | undefined;
+		if (typeof inputs?.timestamp === "number") return inputs.timestamp;
+	}
+	return undefined;
+}
+
+/**
+ * omp has no extension hook for usage rows, so tag them after the transcript appends
+ * them: presentUsageRow stamps the block with its request props synchronously, then
+ * this microtask removes the rows of tool-calling requests before the next frame.
+ */
+function installUsageHiding(state: UsageHideState): void {
+	if (state.patched) return;
+	const prototype = InteractiveMode.prototype as unknown as { present?: PresentMethod };
+	const original = prototype.present;
+	if (typeof original !== "function") return;
+	prototype.present = function (factory, options) {
+		const block = original.call(this, factory, options);
+		if (typeof block === "object" && block !== null) {
+			queueMicrotask(() => {
+				try {
+					const timestamp = usageRowTimestamp(block);
+					if (timestamp !== undefined && state.hidden.has(timestamp)) {
+						this.shell.transcript.remove(block);
+					}
+				} catch {
+					// Display-only extra: a moved internal must never break the transcript.
+				}
+			});
+		}
+		return block;
+	};
+	state.patched = true;
+}
+
+/** First non-empty line of an error result, short enough for one collapsed row. */
+function errorDetail(content: unknown): string | undefined {
+	const texts =
+		typeof content === "string"
+			? [content]
+			: Array.isArray(content)
+				? content.flatMap(part => {
+						if (!part || typeof part !== "object") return [];
+						const { type, text } = part as { type?: unknown; text?: unknown };
+						return type === "text" && typeof text === "string" ? [text] : [];
+					})
+				: [];
+	for (const text of texts) {
+		const line = text
+			.split(/\r?\n/)
+			.map(part => part.replace(/\x1b\[[0-9;]*m/g, "").replace(/\s+/g, " ").trim())
+			.find(Boolean);
+		if (!line) continue;
+		return line.length > 110 ? `${line.slice(0, 109)}…` : line;
+	}
+	return undefined;
 }
 
 /**
@@ -106,7 +208,7 @@ function contentParts(message: MessageLike): readonly ContentPart[] {
  */
 class Grouper {
 	readonly groupOf = new Map<string, Group>();
-	readonly failed = new Set<string>();
+	readonly failed = new Map<string, Failure>();
 	/** The group still taking calls; `undefined` once text or a full block ended it. */
 	current: Group | undefined;
 	/** Thoughts seen since the last group ended, before the next call opens one. */
@@ -150,9 +252,11 @@ class Grouper {
 			case "toolResult": {
 				const id = message.toolCallId;
 				if (id === undefined || !message.isError || this.failed.has(id)) return [];
-				this.failed.add(id);
 				const group = this.groupOf.get(id);
-				return group ? [group.ids[0]!] : [];
+				if (!group) return [];
+				const name = message.toolName ?? group.names[group.ids.indexOf(id)] ?? "tool";
+				this.failed.set(id, { name, detail: errorDetail(message.content) });
+				return [group.ids[0]!];
 			}
 			case "custom":
 			case "hookMessage":
@@ -222,21 +326,52 @@ class Grouper {
 /** A summary-row span: the host's `TspSpan` shape, `t` the text and `s` its style tokens. */
 type Span = { t: string; s?: string };
 
+function countSpans(count: number, [one, many]: [string, string]): Span[] {
+	return [
+		{ t: String(count), s: "strong" },
+		{ t: ` ${count === 1 ? one : many}`, s: "muted" },
+	];
+}
+
 /** The summary row: counts by kind, failures and the expand hint, in omp's own theme. */
-function summaryLabel(group: Group, failed: ReadonlySet<string>): Span[] {
+function summaryLabel(group: Group, failures: readonly Failure[]): Span[] {
 	const counts: Record<Category, number> = { commands: 0, reads: 0, searches: 0, tools: 0 };
 	for (const name of group.names) counts[CATEGORY_OF[name] ?? "tools"]++;
-	const pieces: string[] = [];
-	if (counts.commands > 0) pieces.push(plural(counts.commands, NOUNS.commands));
-	if (group.thoughts > 0) pieces.push(plural(group.thoughts, NOUNS.thoughts));
+	const pieces: Span[][] = [];
+	if (counts.commands > 0) pieces.push(countSpans(counts.commands, NOUNS.commands));
+	if (group.thoughts > 0) pieces.push(countSpans(group.thoughts, NOUNS.thoughts));
 	for (const category of ["reads", "searches", "tools"] as const) {
-		if (counts[category] > 0) pieces.push(plural(counts[category], NOUNS[category]));
+		if (counts[category] > 0) pieces.push(countSpans(counts[category], NOUNS[category]));
 	}
-	const spans: Span[] = [{ t: pieces.join(", "), s: "muted" }];
-	const failures = group.ids.filter(id => failed.has(id)).length;
-	if (failures > 0) spans.push({ t: ", ", s: "muted" }, { t: plural(failures, NOUNS.failed), s: "error" });
-	spans.push({ t: "  (ctrl+o to expand)", s: "dim" });
+	const spans: Span[] = [];
+	for (const piece of pieces) {
+		if (spans.length > 0) spans.push({ t: " · ", s: "dim" });
+		spans.push(...piece);
+	}
+	if (failures.length > 0) {
+		if (spans.length > 0) spans.push({ t: " · ", s: "dim" });
+		spans.push({ t: String(failures.length), s: "error strong" }, { t: " failed", s: "error" });
+	}
+	if (spans.length > 0) spans.push({ t: "  ", s: "dim" });
+	const [key] = getKeybindings().keysFor("app.tools.expand");
+	spans.push(
+		{ t: "(", s: "dim" },
+		{ t: formatKeyHint(key ?? "ctrl+o") || "ctrl+o", s: "muted" },
+		{ t: " to expand)", s: "dim" },
+	);
 	return spans;
+}
+
+/** Compact failure rows under a collapsed summary: tool, then its first error line. */
+function failureRows(failures: readonly Failure[]): Span[][] {
+	const rows = failures.slice(0, 2).map((failure): Span[] => {
+		const spans: Span[] = [{ t: failure.name, s: "toolTitle strong" }];
+		spans.push({ t: " · ", s: "dim" }, { t: failure.detail ?? "failed", s: "error" });
+		return spans;
+	});
+	const hidden = failures.length - rows.length;
+	if (hidden > 0) rows.push([{ t: `+${hidden} more failed`, s: "error" }]);
+	return rows;
 }
 
 export default function toolgroups(pi: ExtensionAPI): void {
@@ -246,6 +381,18 @@ export default function toolgroups(pi: ExtensionAPI): void {
 	let enabled = process.env.OMP_TOOLGROUPS !== "0";
 	let agentRunning = false;
 	let warnedSettingOff = false;
+	const showAllStats = process.env.OMP_TOOLGROUPS_STATS === "all";
+	if (!showAllStats) installUsageHiding(usageHideState);
+
+	const hasToolCall = (message: MessageLike): boolean =>
+		contentParts(message).some(part => part.type === "toolCall");
+
+	const rememberIntermediateUsage = (message: MessageLike): void => {
+		if (!enabled || showAllStats || message.role !== "assistant") return;
+		if (typeof message.timestamp === "number" && hasToolCall(message)) {
+			usageHideState.hidden.add(message.timestamp);
+		}
+	};
 
 	const refresh = (ctx: ExtensionContext, ids: readonly string[]): void => {
 		if (ids.length > 0) ctx.ui?.refreshTranscript?.([...new Set(ids)]);
@@ -256,10 +403,13 @@ export default function toolgroups(pi: ExtensionAPI): void {
 	/** Rebuild the groups from the active branch (resume, switch, rewind, branch). */
 	const rebuild = (ctx: ExtensionContext): void => {
 		grouper.reset();
+		usageHideState.hidden.clear();
 		for (const entry of ctx.sessionManager.getBranch()) {
 			if (entry.type !== "message") continue;
+			const message = entry.message as MessageLike;
+			rememberIntermediateUsage(message);
 			grouper.beginMessage();
-			grouper.feed(entry.message as MessageLike);
+			grouper.feed(message);
 		}
 		// A resumed session is idle: the last group takes no more calls until text or a user message ends it,
 		// but it is not live, so its newest call stays folded.
@@ -277,9 +427,30 @@ export default function toolgroups(pi: ExtensionAPI): void {
 			// call is either the newest of a live group or a group of one, both one row.
 			return isGroupable(block.toolName) ? "compact" : undefined;
 		}
-		if (group.ids.length === 1) return "compact";
+		if (group.ids.length === 1) {
+			if (!block.isError && !grouper.failed.has(block.id)) return "compact";
+			const failure =
+				grouper.failed.get(block.id) ??
+				(block.isError ? { name: block.toolName, detail: errorDetail(block.result?.content) } : undefined);
+			const failures = failure ? [failure] : [];
+			return {
+				compact: {
+					label: summaryLabel(group, failures),
+					...(failures.length > 0 ? { rows: failureRows(failures) } : {}),
+				},
+			};
+		}
 		if (block.id === group.ids[0]) {
-			return { compact: { label: summaryLabel(group, grouper.failed) } };
+			const failures = group.ids.flatMap(id => {
+				const failure = grouper.failed.get(id);
+				return failure ? [failure] : [];
+			});
+			return {
+				compact: {
+					label: summaryLabel(group, failures),
+					...(failures.length > 0 ? { rows: failureRows(failures) } : {}),
+				},
+			};
 		}
 		const live = agentRunning && grouper.current === group;
 		if (live && block.id === group.ids.at(-1)) return "compact";
@@ -325,11 +496,14 @@ export default function toolgroups(pi: ExtensionAPI): void {
 		if (!isMain(ctx)) return;
 		const message = event.message as MessageLike;
 		if (message.role !== "assistant") return;
+		rememberIntermediateUsage(message);
 		refresh(ctx, grouper.feed(message));
 	});
 	pi.on("message_end", (event, ctx) => {
 		if (!isMain(ctx)) return;
-		refresh(ctx, grouper.feed(event.message as MessageLike));
+		const message = event.message as MessageLike;
+		rememberIntermediateUsage(message);
+		refresh(ctx, grouper.feed(message));
 	});
 
 	pi.registerCommand("toolgroups", {

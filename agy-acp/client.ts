@@ -3,8 +3,8 @@
  * architecture:
  * - Spawns unmodified `agy acp --stdio` (never `--agent bridge`, never loopback
  *   tool hijacking, and never injecting `_meta.antigravity.systemPrompt.append`).
- * - Performs ACP v1 `initialize` with `clientInfo` (defaulting to `zed`, which unlocks the full Gemini + Claude + GPT-OSS catalog)
- *   and `clientCapabilities` (`fs` + `terminal`).
+ * - Performs ACP v1 `initialize` with an honest `clientInfo` (`omp`, overridable
+ *   with `OMP_AGY_ACP_CLIENT`) and `clientCapabilities` (`fs` + `terminal`).
  * - Supports `session/new`, `session/list`, `session/resume` -> `session/load`,
  *   `session/set_config_option` (plus legacy `session/set_model` / `session/set_mode`),
  *   `session/prompt`, `session/cancel`, and interactive `session/request_permission`.
@@ -223,7 +223,7 @@ export class AgyAcpClient {
 	}
 
 	get clientName(): string {
-		return this.#config.clientName?.trim() || process.env.OMP_AGY_ACP_CLIENT?.trim() || "zed";
+		return this.#config.clientName?.trim() || process.env.OMP_AGY_ACP_CLIENT?.trim() || "omp";
 	}
 
 	get approvalPolicy(): ApprovalPolicy {
